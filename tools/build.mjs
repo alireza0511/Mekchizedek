@@ -6,6 +6,7 @@
 //   (or put STATICRYPT_PASSWORD=... in tools/.env, which is gitignored)
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { marked } from 'marked';
 import sharp from 'sharp';
@@ -76,6 +77,107 @@ const LANGS = {
         prevEn: '← 上一部分（英文）', nextEn: '下一部分（英文）→', contents: '目录' },
 };
 const has = (code, n) => fs.existsSync(path.join(ROOT, LANGS[code].dir, LANGS[code].file(n)));
+// ---- narration (optional per part and language) ----
+// Put a finished recording at media/audio/<english|farsi|chinese>/part-N.m4a (or .mp3) and rebuild:
+// that page gets a player. The recording is encrypted with its own random key into docs/audio/*.bin;
+// the key sits inside the password-protected page, so the file is useless without the part's password.
+// The encrypted copy is kept in build/audio and reused until the recording or the password changes.
+const AUDIO_CACHE = path.join(ROOT, 'build', 'audio');
+const AUDIO_TYPES = { m4a: 'audio/mp4', mp3: 'audio/mpeg' };
+const AUDIO_TEXT = {
+  en: { listen: 'Listen', loading: 'Loading', error: 'Could not load the audio. Tap to try again.', play: 'Play', pause: 'Pause', back: 'Back 15 seconds', speed: 'Speed', seek: 'Position' },
+  fa: { listen: 'نسخهٔ صوتی', loading: 'در حال بارگذاری', error: 'صدا بارگذاری نشد. دوباره بزنید.', play: 'پخش', pause: 'توقف', back: '۱۵ ثانیه عقب', speed: 'سرعت', seek: 'جای پخش' },
+  zh: { listen: '收听', loading: '加载中', error: '音频加载失败，请点按重试。', play: '播放', pause: '暂停', back: '后退15秒', speed: '速度', seek: '播放位置' },
+};
+const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+function narration(code, n) {
+  const ext = Object.keys(AUDIO_TYPES).find(x => fs.existsSync(path.join(ROOT, 'media', 'audio', LANGS[code].dir, `part-${n}.${x}`)));
+  if (!ext) return null;
+  const data = fs.readFileSync(path.join(ROOT, 'media', 'audio', LANGS[code].dir, `part-${n}.${ext}`));
+  const file = `${code}-part-${n}.bin`, bin = path.join(AUDIO_CACHE, file), meta = bin + '.json';
+  const src = sha(data), pw = sha(`${src}:${PASSWORDS[n]}`);
+  let info = null;
+  if (fs.existsSync(bin) && fs.existsSync(meta)) info = JSON.parse(fs.readFileSync(meta, 'utf8'));
+  if (!info || info.src !== src || info.pw !== pw) {
+    const key = crypto.randomBytes(32), iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+    fs.mkdirSync(AUDIO_CACHE, { recursive: true });
+    fs.writeFileSync(bin, Buffer.concat([iv, c.update(data), c.final(), c.getAuthTag()]));   // iv | ciphertext | tag
+    info = { src, pw, key: key.toString('base64') };
+    fs.writeFileSync(meta, JSON.stringify(info));
+  }
+  // ?v= changes with the recording, so a browser never pairs an old cached file with a new key
+  return { file, bin, key: info.key, type: AUDIO_TYPES[ext], url: `../audio/${file}?v=${sha(info.key).slice(0, 8)}`, size: data.length };
+}
+const playerCss = `
+.player{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--rule);font:14px/1.3 system-ui,sans-serif;letter-spacing:0}
+.player>div{max-width:720px;margin:0 auto;padding:.5rem 1.25rem;display:flex;align-items:center;gap:.6rem}
+.player button{flex:none;height:44px;min-width:44px;border:0;border-radius:22px;background:none;color:var(--fg);font:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
+.player .pp{background:var(--accent);color:var(--bg)}
+.player button:focus-visible,.player input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.player .msg{flex:1;color:var(--mute);cursor:pointer}
+.player input{flex:1;min-width:0;height:44px;margin:0;accent-color:var(--accent);background:none}
+.player .t{flex:none;color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+.player [hidden]{display:none}
+@media (max-width:420px){.player>div{gap:.3rem;padding-inline:.8rem}.player{font-size:13px}}
+`;
+const playerJs = String.raw`(()=>{
+const C=__CONF__,T=C.text,P=document.querySelector('.player'),q=s=>P.querySelector(s);
+const pp=q('.pp'),bk=q('.bk'),sp=q('.sp'),bar=q('input'),tm=q('.t'),msg=q('.msg'),a=new Audio();
+const num=s=>C.lang==='fa'?String(s).replace(/\d/g,d=>'۰۱۲۳۴۵۶۷۸۹'[d]):String(s);
+const clock=s=>{s=Math.max(0,Math.floor(s||0));return num(Math.floor(s/60)+':'+String(s%60).padStart(2,'0'))};
+const icon={play:'M8 5v14l11-7z',pause:'M7 5h4v14H7zM13 5h4v14h-4z'};
+const keep=v=>{try{v===undefined?localStorage.removeItem(C.id):localStorage.setItem(C.id,v)}catch(e){}};
+const kept=()=>{try{return +localStorage.getItem(C.id)||0}catch(e){return 0}};
+let ready=false,busy=false,drag=false,last=0;
+const face=()=>{const on=ready&&!a.paused;pp.querySelector('path').setAttribute('d',on?icon.pause:icon.play);pp.setAttribute('aria-label',on?T.pause:T.play)};
+const show=()=>{if(!drag)bar.value=a.currentTime;tm.textContent=clock(drag?bar.value:a.currentTime)+' / '+clock(a.duration);bar.setAttribute('aria-valuetext',tm.textContent)};
+async function load(){
+ busy=true;msg.textContent=T.loading+'…';
+ // iPhone only lets sound start from a tap: start a silent clip now, swap in the recording once it is here
+ a.src='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';a.play().catch(()=>{});
+ try{
+  const r=await fetch(C.url);if(!r.ok)throw 0;
+  const total=C.size+28,rd=r.body.getReader(),buf=new Uint8Array(total);let n=0;
+  for(;;){const{done,value}=await rd.read();if(done)break;if(n+value.length>total)throw 0;buf.set(value,n);n+=value.length;msg.textContent=T.loading+' '+num(Math.round(n/total*100))+'%'}
+  const key=await crypto.subtle.importKey('raw',Uint8Array.from(atob(C.key),c=>c.charCodeAt(0)),'AES-GCM',false,['decrypt']);
+  const out=await crypto.subtle.decrypt({name:'AES-GCM',iv:buf.subarray(0,12)},key,buf.subarray(12,n));
+  await new Promise((ok,no)=>{a.onloadedmetadata=()=>a.duration>0&&ok();a.onerror=no;a.src=URL.createObjectURL(new Blob([out],{type:C.type}));a.load()});
+  a.onloadedmetadata=a.onerror=null;ready=true;bar.max=a.duration;
+  const at=kept();if(at>0&&at<a.duration-5)a.currentTime=at;
+  msg.hidden=true;[bk,bar,tm,sp].forEach(e=>e.hidden=false);show();
+  if('mediaSession'in navigator&&window.MediaMetadata)navigator.mediaSession.metadata=new MediaMetadata({title:C.title,artist:C.artist});
+  a.play().catch(()=>{});
+ }catch(e){msg.textContent=T.error}
+ busy=false;face();
+}
+const toggle=()=>{if(busy)return;if(!ready)return load();a.paused?a.play().catch(()=>{}):a.pause()};
+pp.onclick=msg.onclick=toggle;
+bk.onclick=()=>{a.currentTime=Math.max(0,a.currentTime-15);show()};
+const R=[1,1.25,1.5,0.85];let ri=0;sp.onclick=()=>{ri=(ri+1)%R.length;a.playbackRate=R[ri];sp.textContent=num(R[ri])+'×'};
+bar.oninput=()=>{drag=true;show()};bar.onchange=()=>{a.currentTime=+bar.value;drag=false;show()};
+a.addEventListener('play',face);a.addEventListener('pause',()=>{face();if(ready&&!a.ended)keep(a.currentTime)});
+a.addEventListener('ended',()=>{face();if(ready)keep()});
+a.addEventListener('timeupdate',()=>{if(!ready)return;show();if(!a.ended&&Math.abs(a.currentTime-last)>5){last=a.currentTime;keep(last)}});
+face();
+})()`;
+function player(code, n, au) {
+  const T = AUDIO_TEXT[code], L = LANGS[code];
+  const conf = { lang: code, id: `mz_audio_${code}_${n}`, url: au.url, key: au.key, type: au.type, size: au.size, text: T,
+    title: `${L.title} — ${L.part(n)}`, artist: code === 'fa' ? 'علیرضا خاکپور' : 'Alireza Khakpour' };
+  const digits = s => code === 'fa' ? s.replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]) : s;
+  const mb = digits(String(Math.max(1, Math.round(au.size / 1e6)))) + (code === 'fa' ? ' مگابایت' : ' MB');
+  return {
+    html: `<div class="player" role="group" aria-label="${T.listen}"><div dir="ltr">
+<button class="pp" aria-label="${T.play}"><svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+<span class="msg" dir="${L.html}" role="status">${T.listen} · ${mb}</span>
+<button class="bk" aria-label="${T.back}" hidden><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5v5h5"/><path d="M4.6 10A8 8 0 1 1 4 13.5"/></svg></button>
+<input type="range" min="0" max="1" step="1" value="0" aria-label="${T.seek}" hidden><span class="t" hidden></span>
+<button class="sp" aria-label="${T.speed}" hidden>${digits('1')}×</button></div></div>`,
+    script: `<script>${playerJs.replace('__CONF__', () => JSON.stringify(conf))}</script>`,
+  };
+}
+
 // wording on each language's password page
 const LOCK = {
   en: { title: n => `Melchizedek — Part ${n}`, text: n => `Enter the password for Part ${n}.`, button: 'Open' },
@@ -190,6 +292,7 @@ async function renderMd(md) {
 
 fs.rmSync(PLAIN, { recursive: true, force: true });
 const BUILT = {};   // language -> part numbers that have a page
+const AUDIO = [];   // encrypted recordings to publish
 for (const code of Object.keys(LANGS)) {
   const L = LANGS[code];
   BUILT[code] = [];
@@ -206,12 +309,15 @@ for (const code of Object.keys(LANGS)) {
     const next = n < 8 ? link(n + 1, L.next, L.nextEn) : '<span></span>';
     const others = Object.keys(LANGS).filter(c => c !== code && (!LANGS[c].optional || has(c, n)))
       .map(c => `<a href="../${c}/part-${n}.html" lang="${c}">${LANGS[c].label}</a>`).join(' · ');
+    const au = narration(code, n);
+    if (au) AUDIO.push(au);
+    const pl = au ? player(code, n, au) : { html: '', script: '' };
     const body = `<nav class="top"><a href="../index.html">${L.title} · ${L.contents}</a><span>${others}</span></nav>
-<main>${content}<nav class="pager">${prev}${next}</nav></main>`;
+${pl.html}<main>${content}<nav class="pager">${prev}${next}</nav></main>${pl.script}`;
     const fonts = code === 'zh' ? (await zhFonts(textOf(body) + L.title + L.part(n), 400)) + (await zhFonts(boldOf(content), 600)) : '';
-    fs.writeFileSync(path.join(PLAIN, code, `part-${n}.html`), page({ lang: code, dir: L.html, title: `${L.title} — ${L.part(n)}`, body, fonts }));
+    fs.writeFileSync(path.join(PLAIN, code, `part-${n}.html`), page({ lang: code, dir: L.html, title: `${L.title} — ${L.part(n)}`, body, fonts: fonts + (au ? playerCss : '') }));
     BUILT[code].push(n);
-    console.log(`built ${code}/part-${n}.html`);
+    console.log(`built ${code}/part-${n}.html${au ? ' + audio' : ''}`);
   }
 }
 // ---- dashboard (open, no password): title, author, carousel of parts ----
@@ -393,6 +499,10 @@ for (const n of PARTS) {
     fs.writeFileSync(f, html);
   }
   console.log(`encrypted part ${n} (${codes.join(' + ')})`);
+}
+for (const root of [PLAIN, OUT]) for (const au of AUDIO) {   // already encrypted
+  fs.mkdirSync(path.join(root, 'audio'), { recursive: true });
+  fs.copyFileSync(au.bin, path.join(root, 'audio', au.file));
 }
 fs.writeFileSync(path.join(OUT, '.nojekyll'), '');
 fs.writeFileSync(path.join(OUT, 'robots.txt'), 'User-agent: *\nDisallow: /\n');

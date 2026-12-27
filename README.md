@@ -30,6 +30,18 @@ Then commit and push only `docs/`:
     git add docs tools/build.mjs tools/package*.json tools/.staticrypt.json
     git commit -m "Update reading draft" && git push
 
+## Audio
+
+Save a finished recording as one file per part and language, then rebuild:
+
+    media/audio/english/part-5.m4a     (.mp3 also works)
+    media/audio/farsi/part-5.m4a
+    media/audio/chinese/part-5.m4a
+
+That page gets a player; pages without a recording stay as they are. The recording
+is encrypted into `docs/audio/` and opens only from the password-protected page.
+Audacity projects (.aup4) don't work here: export them as M4A or MP3 first.
+
 Changing a part's password logs readers out of that part only.
 
 ## GitHub Pages (one time)
