@@ -330,7 +330,8 @@ const COVERS = {
   4: 'Footprints Toward Distant Sea Stacks.png',
   5: 'Rainy Solitude at the Grand Steps.png',
   6: '6.8.png',
-  7: null, 8: null,
+  7: 'Torchlit Ascent Beneath the Milky Way.png',
+  8: null,
 };
 const PAINT = { 6: ['#c89a5a', '#5b3a1e'], 7: ['#3c4d7a', '#120f24'], 8: ['#1fa5a0', '#05303a'] };
 // Weekly release: Part 1 on Sat 7 Nov 2026, then every 7 days, at midnight US Central time.
